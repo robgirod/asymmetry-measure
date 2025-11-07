@@ -28,7 +28,7 @@ def translate_center_of_mass(img):
     Returns:
     img: 3D numpy array, translated to center
     '''
-    
+
     # First get the edges to speed up
     edges = sobel(img)
     otsu = threshold_otsu(edges)

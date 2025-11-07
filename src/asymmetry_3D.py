@@ -8,7 +8,6 @@ import imageio as iio
 import numpy as np
 from scipy.optimize import minimize
 from scipy.spatial.distance import directed_hausdorff
-from sklearn import decomposition
 from skimage import registration
 from skimage.transform import warp, downscale_local_mean, EuclideanTransform, rotate
 from skimage import img_as_float32
@@ -226,8 +225,7 @@ def chirality_distance_3D(to_optimize, img, distance, step_rot = 0, step_transla
         u, v, w, a, b, c = to_optimize
     
     # Mirror image
-    img_mirror = np.flip(img, axis = 0)
-    img_mirror = np.flip(img, axis = 0)
+    img_mirror = np.flip(img, axis = 1)
 
     # Transform image by translation and rotation
     # This is what needs to be optimized
@@ -238,8 +236,6 @@ def chirality_distance_3D(to_optimize, img, distance, step_rot = 0, step_transla
         return 1.0/IoU(img, img_mirror) # 1/IoU converges better than 1-IoU
     elif distance == 'Hausdorff':
         return round(hausdorff_distance_scipy(img, img_mirror), 6)
-    elif distance == 'DU':
-        return disjunctive_union(img, img_mirror)
     elif distance == 'DU':
         return disjunctive_union(img, img_mirror)
     else:

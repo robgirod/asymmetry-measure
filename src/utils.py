@@ -25,6 +25,8 @@ from skimage.draw import line_nd, ellipse, polygon
 from tqdm import tqdm, trange
 from itertools import product
 import math
+import torch
+import torch.nn.functional as F
 from scipy.ndimage import affine_transform
 
 
@@ -52,6 +54,46 @@ def plot_histogram(vol):
     #ax[1].set_ylim(0, max_y)
 
     plt.show()
+
+def pad_to_cube(volume, pad_value=0):
+    """
+    Pads a 3D numpy array (D, H, W) to make it cubic: D = H = W = max(D, H, W).
+    
+    Parameters:
+        volume (np.ndarray): Input 3D array.
+        pad_value (float or int): Value used for padding. Default is 0.
+    
+    Returns:
+        np.ndarray: Cubic padded array.
+    """
+    D, H, W = volume.shape
+    max_dim = max(D, H, W)
+
+    # Calculate padding for each dimension
+    pad_d = max_dim - D
+    pad_h = max_dim - H
+    pad_w = max_dim - W
+
+    # Split padding evenly on both sides (or +1 on the right if odd)
+    pad_before_d = pad_d // 2
+    pad_after_d = pad_d - pad_before_d
+    pad_before_h = pad_h // 2
+    pad_after_h = pad_h - pad_before_h
+    pad_before_w = pad_w // 2
+    pad_after_w = pad_w - pad_before_w
+
+    # Apply np.pad
+    padded = np.pad(
+        volume,
+        pad_width=((pad_before_d, pad_after_d),
+                   (pad_before_h, pad_after_h),
+                   (pad_before_w, pad_after_w)),
+        mode='constant',
+        constant_values=pad_value
+    )
+
+    return padded
+
 
 def crop_percentile_intensity(vol):
 
@@ -249,8 +291,83 @@ def get_edges(img):
     edges = sobel(img)
     return edges > threshold_otsu(edges)
 
-def transform_3D(img, shifts = (0, 0, 0), angles = (0, 0, 0)):
+def make_affine_matrices(params, vol_shape):
+    '''
+    Function to create matrices for affine transformation in pytorch
+    Does work in batch mode
 
+    params:     [N, 6] tensor of (shift_x, shift_y, shift_z, angle_x, angle_y, angle_z)
+                angles in DEGREES, shifts in PIXELS (same as skimage)
+    vol_shape:  (D, H, W)
+
+    returns: [N, 3, 4] tensor of affine matrices for torch affine_grid
+    '''
+
+    N = params.shape[0]
+    D, H, W = vol_shape
+    angles = torch.deg2rad(params[:, 3:6])
+    shifts = params[:, 0:3]
+
+    # Rotation matrices (ZYX)
+    rz, ry, rx = -angles[:, 0], -angles[:, 1], -angles[:, 2] 
+    cosx, sinx = torch.cos(rx), torch.sin(rx)
+    cosy, siny = torch.cos(ry), torch.sin(ry)
+    cosz, sinz = torch.cos(rz), torch.sin(rz)
+
+    Rx = torch.stack([
+        torch.ones_like(rx), torch.zeros_like(rx), torch.zeros_like(rx),
+        torch.zeros_like(rx), cosx, -sinx,
+        torch.zeros_like(rx), sinx, cosx
+    ], dim=1).reshape(N, 3, 3)
+
+    Ry = torch.stack([
+        cosy, torch.zeros_like(ry), siny,
+        torch.zeros_like(ry), torch.ones_like(ry), torch.zeros_like(ry),
+        -siny, torch.zeros_like(ry), cosy
+    ], dim=1).reshape(N, 3, 3)
+
+    Rz = torch.stack([
+        cosz, -sinz, torch.zeros_like(rz),
+        sinz, cosz, torch.zeros_like(rz),
+        torch.zeros_like(rz), torch.zeros_like(rz), torch.ones_like(rz)
+    ], dim=1).reshape(N, 3, 3)
+
+    # Chain rotation in XYZ order
+    R = Rz @ Ry @ Rx   # (N,3,3)
+    
+    # Correction for anisotropy of the affine grid sampling
+    S = torch.tensor([[W, 0, 0],
+                      [0, H, 0],
+                      [0, 0, D]], dtype=R.dtype, device=R.device)
+    #S_inv = torch.inverse(S)
+    R_iso = torch.linalg.solve(S, R) @ S  # faster than S_inv @ R @ S
+
+    # Homogeneous 4×4 rotation matrix
+    R_h = torch.eye(4, device=R.device, dtype=R.dtype).unsqueeze(0).repeat(N, 1, 1)
+    R_h[:, :3, :3] = R_iso
+
+    # Normalize translations to [-1, 1] for affine_grid.
+    # (W-1), (H-1), (D-1) if align_corners=True below.
+    # Shifts[:,2] <-> W, Shifts[:,1] <-> H, Shifts[:,0] <-> D
+    t_norm = torch.stack([
+        2.0 * -shifts[:,2] / W,
+        2.0 * -shifts[:,1] / H,
+        2.0 * -shifts[:,0] / D,
+    ], dim=1)
+
+    # Homogeneous 4×4 translation matrix
+    T_h = torch.eye(4, device=R.device, dtype=R.dtype).unsqueeze(0).repeat(N, 1, 1)
+    T_h[:, :3, 3] = t_norm
+
+    # Build [N,3,4] affine = R @ t_norm
+    affine = R_h @ T_h # right>left order, translate then rotate to match skimage
+
+    return affine[:, :3, :].half()
+
+def transform_3D(img, shifts = (0, 0, 0), angles = (0, 0, 0)):
+    '''
+    Angles in degrees
+    '''
     angles = np.deg2rad(np.array(angles))
     center = np.array(img.shape) // 2
     shifts = -center - np.array(shifts)
@@ -258,14 +375,27 @@ def transform_3D(img, shifts = (0, 0, 0), angles = (0, 0, 0)):
     tform1 = EuclideanTransform(translation = center, rotation = angles, dimensionality = 3)
     tform2 = EuclideanTransform(translation = shifts, dimensionality = 3)
     tform = tform2 + tform1
-    
+   
     return affine_transform(img, tform, order = 0, mode = 'constant')
+
+def mat_transform_3D(img, shifts = (0, 0, 0), angles = (0, 0, 0)):
+    '''
+    Angles in degrees
+    '''
+    angles = np.deg2rad(np.array(angles))
+    center = np.array(img.shape) // 2
+    shifts = -center - np.array(shifts)
+
+    tform1 = EuclideanTransform(translation = center, rotation = angles, dimensionality = 3)
+    tform2 = EuclideanTransform(translation = shifts, dimensionality = 3)
+   
+    return  (tform2, tform1)
 
 def save_result(img, param_mirror, filename):
     '''
     Method to save the mirror and translated volume giving the lowest asymmetry
     '''
-    img_mirror = np.flip(img, axis = 0)
+    img_mirror = np.flip(img, axis = 1)
     img_mirror_t = transform_3D(img_mirror, shifts = param_mirror[:3], angles = param_mirror[3:])
 
     img = (img - np.min(img)) / np.max(img)
@@ -288,7 +418,7 @@ def visualize_distance(img, param_mirror):
     images the closest surface of the optimized mirror image
     '''
 
-    img_mirror = np.flip(img, axis = 0)
+    img_mirror = np.flip(img, axis = 1)
     img_mirror_t = transform_3D(img_mirror, shifts = param_mirror[:3], angles = param_mirror[3:])
 
     print('Getting surface coordinates ...')
@@ -308,7 +438,7 @@ def show_results(img, param_mirror, V = None):
     '''
     Method to display the original and optimized mirror
     '''
-    img_mirror = np.flip(img, axis = 0)
+    img_mirror = np.flip(img, axis = 1)
     img_mirror_t = transform_3D(img_mirror, shifts = param_mirror[:3], angles = param_mirror[3:])
     center = np.array(img.shape) // 2
 

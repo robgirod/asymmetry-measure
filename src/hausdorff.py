@@ -13,7 +13,6 @@ import imageio as iio
 import numpy as np
 from scipy.optimize import minimize
 from scipy.spatial.distance import directed_hausdorff
-from sklearn import decomposition
 from skimage import registration
 from skimage.transform import warp, downscale_local_mean, EuclideanTransform, rotate
 from skimage import img_as_float32
