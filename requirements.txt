@@ -1,5 +1,7 @@
 For asymmetry_3D:
 
+Python 3.11
+pytorch
 matplotlib
 imageio
 numpy
